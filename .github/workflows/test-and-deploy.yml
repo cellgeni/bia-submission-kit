@@ -26,6 +26,12 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: pip install -r requirements.txt markdown
+      # RO-Crate output is compared with bia-ro-crate-validator (Python >= 3.13; the bia-submission-v0
+      # profile is not in a PyPI release yet, so a reviewed commit is pinned)
+      - if: matrix.python == '3.13'
+        run: |
+          pip install "bia-ro-crate-validator @ git+https://github.com/BioImage-Archive/bia-ro-crate-validator@1dd691bcc760874146365d3fc559fc661d38b45e"
+          echo "BIA_REQUIRE_VALIDATOR=1" >> "$GITHUB_ENV"
       - run: python tests/test_bia_kit.py
 
   build-site:

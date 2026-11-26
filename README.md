@@ -7,7 +7,9 @@
 Templates and tools for preparing the metadata of a **BioImage Archive** submission without typing
 the same information repeatedly into the online form. You describe the study once, in a web form or in
 an Excel workbook. The kit checks the entries and writes the submission file the archive accepts
-(BioStudies **PageTab TSV**, template `BioImages.v5`).
+(BioStudies **PageTab TSV**, template `BioImages.v5`). It can also save the submission as a **BIA RO-Crate**
+in the format checked by the archive's [bia-ro-crate-validator](https://github.com/BioImage-Archive/bia-ro-crate-validator)
+(see [RO-Crate output](#ro-crate-output)).
 
 ## What is in the kit
 
@@ -94,6 +96,7 @@ python bia_kit.py template    blank.xlsx                 # new blank template
 python bia_kit.py import-tsv  export.tsv  study.xlsx     # existing submission -> workbook
 python bia_kit.py check       study.xlsx  [--filelist-dir DIR]
 python bia_kit.py build       study.xlsx  study.tsv      # refuses to write while errors remain
+python bia_kit.py ro-crate    study.xlsx  crate/  [--filelist-dir DIR]   # BIA RO-Crate, see below
 python bia_kit.py diff        old.tsv     new.tsv        # what changed between two submission files
 python bia_kit.py xenium-scan DATA_DIR --relative-to UPLOAD_ROOT --out scan/ [--workbook study.xlsx]
 python web/build_web.py                                  # build the single-file form -> dist/
@@ -107,6 +110,37 @@ analysis software version recorded by the instrument. With `--workbook`, it repo
 entry or name disagrees with the instrument record. Matching assumes the region name entered on the
 instrument equals the specimen title. The scan itself needs only the Python standard library, so it can run
 on the cluster where the data are.
+
+## RO-Crate output
+
+`python bia_kit.py ro-crate study.xlsx crate/` (or *Download RO-Crate* in the web form, which asks for the
+file lists and saves a .zip) writes the two files a BIA RO-Crate submission consists of:
+
+* `ro-crate-metadata.json`: the study as the root dataset, one dataset per study component, and the
+  biosamples, sample preparations, image acquisitions, analyses, correlations, authors, organisations,
+  publications, grants and links. Each study component's dataset is linked to the biosamples, preparations,
+  acquisitions, analyses and correlations of its Specimens rows. The file has exactly the layout that
+  bia-ro-crate-validator itself writes: its JSON-LD context, every model field (unset ones as `null` or `[]`)
+  and its entity order.
+* `file_list.tsv`: one list made from the file lists of all study components, read from `--filelist-dir`
+  (default: the workbook's folder). Columns `file_path`, `dataset` and `type`, followed by the other columns of
+  your file lists. `type` is `http://bia/Image` for common image formats and `http://bia/File` otherwise; to
+  set it yourself, add a `type` column to your file list (`Image`, `File`, `AnnotationData` or a full URL).
+  The web form matches the chosen files to study components by file name, so give each file list its own name.
+
+Check the result with the validator (Python 3.13 or newer):
+
+```bash
+pip install "bia-ro-crate-validator @ git+https://github.com/BioImage-Archive/bia-ro-crate-validator"
+bia-ro-crate validate crate/ --profile bia-submission-v0
+```
+
+The profile asks for more than the PageTab route, so the kit reports these as errors when it writes a crate:
+the licence must be CC0 or CC BY 4.0, every image acquisition needs its FBbi term, every study component
+needs its file list, and a study component with an image acquisition needs at least one image file.
+Mapping notes: a biosample's *Biological entity*, *Description* and `desc:` lines form its description;
+specimens are not separate entities (the profile has no file-list column for them). Annotation datasets
+(`associatedAnnotationMethod`, source-image column) are not produced.
 
 ## Web form: how it works and what to know
 

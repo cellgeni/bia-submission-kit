@@ -4,6 +4,7 @@ All data used here are SYNTHETIC: the fictional example in examples/synthetic/ a
 folders generated on the fly.
 """
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -226,6 +227,92 @@ def _():
     K.api_export_xlsx(json.dumps(d), str(x))
     r2 = json.loads(K.api_build(json.dumps({**json.loads(K.api_import_xlsx(str(x))), "keep_empty": True})))
     assert r2["tsv"] == r["tsv"]
+
+
+FILE_LIST = HERE / "examples" / "synthetic" / "file_list.tsv"
+
+
+def crate():
+    study, tables, *_ = load()
+    return study, tables, *K.build_crate(study, tables, filelist_dir=FILE_LIST.parent)
+
+
+@case("RO-Crate: bia-submission-v0 structure (root study, datasets, file list schema, licence, references)")
+def _():
+    *_, c, tsv, issues = crate()
+    assert issues.count("ERROR") == 0, msgs(issues, "ERROR")
+    g = {e["@id"]: e for e in c["@graph"]}
+    assert c["@context"][0] == "https://w3id.org/ro/crate/1.1/context"
+    assert g["ro-crate-metadata.json"]["about"] == {"@id": "./"}
+    root = g["./"]
+    assert "bia:Study" in root["@type"] and root["license"] == "https://creativecommons.org/licenses/by/4.0/"
+    datasets = [i for i, e in g.items() if "bia:Dataset" in e["@type"]]
+    assert {x["@id"] for x in root["hasPart"]} == {"file_list.tsv", *datasets} and len(datasets) == 1
+    ds = g[datasets[0]]
+    for f in ("associatedBiologicalEntity", "associatedSpecimenImagingPreparationProtocol",
+              "associatedImageAcquisitionProtocol", "associatedImageAnalysisMethod"):
+        assert ds[f], f
+    assert len(ds["associatedBiologicalEntity"]) == 2
+    refs = re.findall(r'\{"@id": "([^"]+)"\}', json.dumps(c["@graph"]))
+    missing = {r for r in refs if r not in g} - {"https://w3id.org/ro/crate/1.1"}
+    assert not missing, missing
+    rows = [line.split("\t") for line in tsv.splitlines()]
+    assert rows[0][:3] == ["file_path", "dataset", "type"] and len(rows) == 9
+    assert all(r[1] == datasets[0] and r[2] == K.BIA_IMAGE for r in rows[1:])
+    cols = [g[x["@id"]]["columnName"] for x in g[g["file_list.tsv"]["tableSchema"]["@id"]]["column"]]
+    assert cols == rows[0], cols
+    assert g["NCBI:txid10090"]["scientificName"] == "Mus musculus"
+
+
+@case("RO-Crate: missing file list, missing FBbi term and non-image files are errors")
+def _():
+    study, tables, *_ = load()
+    tables["Acquisitions"][0]["Imaging method term ID"] = ""
+    _, _, issues = K.build_crate(study, tables, filelist_dir=_TMP)
+    e = " | ".join(msgs(issues, "ERROR"))
+    assert "was not provided" in e and "Imaging method term ID (FBbi)" in e, e
+    study, tables, *_ = load()
+    fl = "Files\ttype\nnotes/readme.txt\t\na/b.ome.tif\tFile\n"
+    _, tsv, issues = K.build_crate(study, tables, file_lists={"file_list.tsv": fl})
+    assert any("none of its files is an image" in m for m in msgs(issues, "ERROR")), msgs(issues)
+    assert tsv.splitlines()[1].endswith("\t" + K.BIA_FILE) and tsv.splitlines()[0] == "file_path\tdataset\ttype"
+
+
+@case("RO-Crate: CLI writes the crate; web API returns the same metadata and a zip")
+def _():
+    import zipfile
+    study, tables, c, tsv, _ = crate()
+    d = json.loads(K.api_import_tsv(EXAMPLE.read_text(encoding="utf-8")))
+    z = _TMP / "crate.zip"
+    r = json.loads(K.api_build_crate(json.dumps(d), json.dumps({"file_list.tsv": FILE_LIST.read_text()}), str(z)))
+    assert r["errors"] == 0 and json.loads(r["metadata"]) == c and r["file_list"] == tsv
+    assert sorted(zipfile.ZipFile(z).namelist()) == ["file_list.tsv", "ro-crate-metadata.json"]
+    if not have_openpyxl():
+        return
+    wb = _TMP / "crate.xlsx"
+    K.write_workbook(wb, study, tables, K.import_blocks(K.parse_pagetab(EXAMPLE))[2])
+    assert K.main(["ro-crate", str(wb), str(_TMP / "crate"), "--filelist-dir", str(FILE_LIST.parent)]) == 0
+    assert json.loads((_TMP / "crate" / "ro-crate-metadata.json").read_text()) == c
+
+
+@case("RO-Crate: identical to bia-ro-crate-validator's serialisation and passes --profile bia-submission-v0")
+def _():
+    try:
+        from bia_ro_crate.core.parser.jsonld_metadata_parser import JSONLDMetadataParser
+        from bia_ro_crate.models.ro_crate_generator_utils import generate_embeded_bia_context
+        from bia_ro_crate.validator import bia_roc_validation
+    except ImportError:                   # needs Python >= 3.13 and the package (see the CI workflow)
+        assert not os.environ.get("BIA_REQUIRE_VALIDATOR"), "bia-ro-crate-validator is not installed"
+        return
+    *_, c, tsv, _ = crate()
+    out = _TMP / "crate_v"
+    K.write_crate(out, c, tsv)
+    assert {"@context": c["@context"]} == generate_embeded_bia_context()
+    p = JSONLDMetadataParser(out)
+    p.parse()
+    assert p.result.to_dict(ordered=True)["@graph"] == c["@graph"]
+    report = bia_roc_validation(out, "report", profile="bia-submission-v0")
+    assert not report["issues"]["ERROR"] and not report["issues"]["CRITICAL"], report["issues"]
 
 
 # concrete identifiers / sample values must not appear in explanations

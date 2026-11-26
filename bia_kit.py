@@ -19,6 +19,9 @@ Commands
   import-tsv  PAGETAB.tsv OUT.xlsx        pre-fill a workbook from an existing PageTab TSV
   check       WORKBOOK.xlsx               validate only (exit 1 on errors)
   build       WORKBOOK.xlsx OUT.tsv       validate + write PageTab TSV (refuses on errors)
+  ro-crate    WORKBOOK.xlsx OUT_DIR       validate + write a BIA RO-Crate (ro-crate-metadata.json + file_list.tsv
+                                          merged from the study components' file lists), as checked by
+                                          bia-ro-crate-validator --profile bia-submission-v0
   diff        A.tsv B.tsv                 semantic comparison of two PageTab TSVs
   xenium-scan ROOT [ROOT ...] --out DIR   read experiment.xenium of each Xenium output
                                           bundle, write bundle table + file list, and
@@ -730,28 +733,48 @@ FILE_PATH_SEGMENT = re.compile(r"^[A-Za-z0-9!\-_.*'() ]+$")
 def check_file_list(path: Path, issues: Issues, where: str):
     """BioImage Archive file-list rules (help-file-list page)."""
     with open(path, newline="", encoding="utf-8-sig") as fh:
-        rows = list(csv.reader(fh, delimiter="\t"))
+        check_file_list_rows(path.name, list(csv.reader(fh, delimiter="\t")), issues, where)
+
+
+def check_file_list_rows(name: str, rows: list, issues: Issues, where: str):
     if not rows or not rows[0] or rows[0][0] != "Files":
-        issues.add("ERROR", where, f"{path.name}: first header column must be 'Files'")
+        issues.add("ERROR", where, f"{name}: first header column must be 'Files'")
         return
     seen, bad = set(), []
     for n, r in enumerate(rows[1:], 2):
         if not r or not any(c.strip() for c in r):
-            issues.add("ERROR", where, f"{path.name}: blank line at row {n}")
+            issues.add("ERROR", where, f"{name}: blank line at row {n}")
             continue
         p = r[0]
         if p in seen:
-            issues.add("ERROR", where, f"{path.name}: duplicate path at row {n}: {p}")
+            issues.add("ERROR", where, f"{name}: duplicate path at row {n}: {p}")
         seen.add(p)
         if "\\" in p or p.endswith(" ") or p.endswith("/") or not all(
                 FILE_PATH_SEGMENT.match(s) for s in p.split("/")):
             bad.append(f"row {n}: {p}")
     if bad:
-        issues.add("ERROR", where, f"{path.name}: {len(bad)} path(s) with disallowed characters; first ones: {bad[:3]}")
-    issues.add("INFO", where, f"{path.name}: {len(rows) - 1} file rows checked")
+        issues.add("ERROR", where, f"{name}: {len(bad)} path(s) with disallowed characters; first ones: {bad[:3]}")
+    issues.add("INFO", where, f"{name}: {len(rows) - 1} file rows checked")
 
 
-def build_blocks(study, tables, keep_empty=False, filelist_dir=None) -> tuple:
+def biosample_taxon(r) -> tuple:
+    """(NCBI taxon id as written or looked up, True if it was looked up from the organism name)."""
+    tax = re.sub(r"^NCBITaxon[_:]", "", r.get("NCBITaxon ID", ""))
+    if tax:
+        return tax, False
+    tax = TAXA.get(r.get("Organism", "").split("(")[0].strip().lower(), "")
+    return tax, bool(tax)
+
+
+def biosample_description(r) -> str:
+    parts = [r["Description"]] if r.get("Description") else []
+    parts += [f"{h[len(DESC_PREFIX):]}: {r[h]}" for h in r if h.startswith(DESC_PREFIX) and r[h]]
+    return "\n".join(parts)
+
+
+def build_blocks(study, tables, keep_empty=False, filelist_dir=None, plan=None) -> tuple:
+    """Validate and build PageTab blocks. If `plan` is a dict, it receives the resolved
+    definitions (indexes by name and the specimen associations per study component)."""
     I = Issues()
     T = {k: tables.get(k, []) for k in TABLES}
 
@@ -939,7 +962,7 @@ def build_blocks(study, tables, keep_empty=False, filelist_dir=None) -> tuple:
         if combo in combos:
             I.add("WARN", W("Specimens", r), f"duplicate row for specimen {title!r}")
         combos.add(combo)
-        assoc_by_sc.setdefault(sc, []).append({"b": b, "s": title, "a": a, "an": an, "co": co, "row": r})
+        assoc_by_sc.setdefault(sc, []).append({"b": b, "s": title, "p": p, "a": a, "an": an, "co": co, "row": r})
         # sanity: specimen title starting with ANOTHER biosample's title
         for bt in sorted(bios, key=len, reverse=True):
             if bt != b and re.match(re.escape(bt) + r"[-_ .]", title) and not re.match(re.escape(b) + r"[-_ .]", title):
@@ -959,25 +982,20 @@ def build_blocks(study, tables, keep_empty=False, filelist_dir=None) -> tuple:
     human_cols = set()
     for n, (t, r) in enumerate(bios.items(), 1):
         org = r.get("Organism", "")
-        tax = re.sub(r"^NCBITaxon[_:]", "", r.get("NCBITaxon ID", ""))
-        if not tax:
-            sci = org.split("(")[0].strip().lower()
-            tax = TAXA.get(sci, "")
-            if tax:
-                I.add("INFO", W("Biosamples", r), f"NCBITaxon ID {tax} filled from organism name {org!r}")
-            else:
-                I.add("WARN", W("Biosamples", r), f"no NCBITaxon ID for {org!r} - add it (number only)")
+        tax, from_name = biosample_taxon(r)
+        if from_name:
+            I.add("INFO", W("Biosamples", r), f"NCBITaxon ID {tax} filled from organism name {org!r}")
+        elif not tax:
+            I.add("WARN", W("Biosamples", r), f"no NCBITaxon ID for {org!r} - add it (number only)")
         elif not tax.isdigit():
             I.add("ERROR", W("Biosamples", r), f"NCBITaxon ID must be a number: {r.get('NCBITaxon ID')!r}")
-        desc_parts = [r["Description"]] if r.get("Description") else []
         desc_cols = [h for h in r if h.startswith(DESC_PREFIX) and r[h]]
-        desc_parts += [f"{h[len(DESC_PREFIX):]}: {r[h]}" for h in desc_cols]
         if tax == "9606":
             human_cols.update(h[len(DESC_PREFIX):] for h in desc_cols)
         bb = Block("Biosample", accno(r, "_accno", "bios", n, t), study_acc)
         bb.add("Title", t)
         bb.add("Organism", org, [("[", "Ontology", "NCBITaxon"), ("[", "TermId", f"NCBITaxon_{tax}")] if tax else [])
-        bb.add("Description", "\n".join(desc_parts))
+        bb.add("Description", biosample_description(r))
         bb.add("Biological entity", r.get("Biological entity", ""))
         for name in ("Experimental variable", "Intrinsic variable", "Extrinsic variable"):
             if r.get(name):
@@ -1112,7 +1130,311 @@ def build_blocks(study, tables, keep_empty=False, filelist_dir=None) -> tuple:
             if k not in used[sheet]:
                 I.add("WARN", W(sheet, r), f"{k!r} is defined but never used"
                       + (" (not referenced by any Specimens row)" if sheet != "Organisations" else ""))
+    if plan is not None:
+        plan.update(bios=bios, prots=prots, acqs=acqs, anas=anas, cors=cors, scs=scs, orgs=orgs,
+                    assoc_by_sc=assoc_by_sc, keywords=keywords)
     return blocks, I
+
+
+# ============================================================ workbook -> BIA RO-Crate
+# Format of the bia-ro-crate-validator (github.com/BioImage-Archive/bia-ro-crate-validator, profile
+# bia-submission-v0): ro-crate-metadata.json plus ONE file_list.tsv merged from the study components'
+# file lists. Entities are written as that package serialises them (BIAROCrateMetadata.to_dict(ordered=True)):
+# every model field present (unset = null / []), graph ordered by entity type then @id, and the JSON-LD
+# context its generate_embeded_bia_context() produces. tests/test_bia_kit.py compares both with the package.
+CRATE_LICENSES = {
+    "CC0": "https://creativecommons.org/publicdomain/zero/1.0/",
+    "CC BY 4.0": "https://creativecommons.org/licenses/by/4.0/",
+}
+CRATE_PREFIXES = {"bia": "http://bia/", "csvw": "http://www.w3.org/ns/csvw#", "dc": "http://purl.org/dc/terms/",
+                  "rdf": "http://www.w3.org/1999/02/22-rdf-syntax-ns#", "schema": "http://schema.org/"}
+# context terms named like their property, per prefix ("*" = @set container) ...
+_CTX_SAME = {
+    "schema": "abstract additionalType address author* dateModified datePublished description email funder* funding* "
+              "hasPart* identifier keywords* license memberOf* name",
+    "bia": "accessionId acknowledgement annotationCoverage annotationCriteria annotationMethod* annotationSourceIndicator "
+           "associatedAnnotationMethod* associatedBiologicalEntity* associatedCreationProcess "
+           "associatedImageAcquisitionProtocol* associatedProtocol* associatedSourceImage* authorNames "
+           "channelBiologicalEntity channelContentDescription doi experimentalVariableDescription* "
+           "extrinsicVariableDescription* fbbiId* featuresAnalysed fiducialsUsed fundingStatement growthProtocol "
+           "imageAcquisitionProtocol* imagingInstrumentDescription imagingMethodName* imagingPreparationProtocol* "
+           "inputImage* intrinsicVariableDescription* protocol* pubmedId relatedPublication* resultOf role* "
+           "signalChannelInformation* signalContrastMechanismDescription spatialInformation subject "
+           "transformationDescription transformationMatrix website yearPublished",
+    "csvw": "column* propertyUrl tableSchema",
+}
+# ... and the others
+_CTX_RENAMED = {
+    "associatedImageAnalysisMethod": "bia:associatedAnalysisMethod*",
+    "associatedImageCorrelationMethod": "bia:associatedCorrelationMethod*",
+    "associatedSpecimen": "bia:associatedSubject",
+    "associatedSpecimenImagingPreparationProtocol": "bia:associatedImagingPreparationProtocol*",
+    "biologicalEntity": "bia:sampleOf*",
+    "columnName": "csvw:name",
+    "commonName": "http://rs.tdwg.org/dwc/terms/vernacularName",
+    "methodType": "bia:annotationMethodType*",
+    "organismClassification": "schema:taxonomicRange*",
+    "scientificName": "http://rs.tdwg.org/dwc/terms/scientificName",
+    "seeAlso": "http://www.w3.org/2000/01/rdf-schema#seeAlso*",
+}
+# model -> (@type, fields in the validator's order; "*" = list). Dict order = the validator's TYPE_ORDER;
+# Taxon is not in it, so it is written last.
+_CRATE_MODELS = {
+    "Study": (["Dataset", "bia:Study"],
+              "name author* description license datePublished dateModified keywords* acknowledgement hasPart* "
+              "accessionId doi seeAlso* relatedPublication* funding* fundingStatement"),
+    "Contributor": (["Person", "bia:Contributor"], "name address website memberOf* role* email"),
+    "Affiliation": (["Organization", "bia:Affiliation"], "name address website"),
+    "Publication": (["bia:Publication"], "name authorNames yearPublished pubmedId doi"),
+    "Grant": (["bia:Grant"], "funder* name identifier"),
+    "FundingBody": (["bia:FundingBody"], "name identifier"),
+    "ExternalReference": (["bia:ExternalReference"], "description additionalType"),
+    "Dataset": (["Dataset", "bia:Dataset"],
+                "name description associatedBiologicalEntity* associatedSpecimenImagingPreparationProtocol* "
+                "associatedSpecimen associatedCreationProcess associatedSourceImage* associatedImageAcquisitionProtocol* "
+                "associatedAnnotationMethod* associatedImageAnalysisMethod* associatedImageCorrelationMethod* "
+                "associatedProtocol*"),
+    "ImageAcquisitionProtocol": (["bia:ImageAcquisitionProtocol"],
+                                 "name description abstract imagingInstrumentDescription imagingMethodName* fbbiId*"),
+    "BioSample": (["bia:BioSample"],
+                  "name description experimentalVariableDescription* extrinsicVariableDescription* "
+                  "intrinsicVariableDescription* organismClassification* growthProtocol"),
+    "SpecimenImagingPreparationProtocol": (["bia:SpecimenImagingPreparationProtocol"],
+                                           "name description abstract signalChannelInformation*"),
+    "ImageCorrelationMethod": (["bia:ImageCorrelationMethod"],
+                               "name description abstract fiducialsUsed transformationMatrix"),
+    "ImageAnalysisMethod": (["bia:ImageAnalysisMethod"], "name description abstract featuresAnalysed"),
+    "FileList": (["File", "bia:FileList", "csvw:Table"], "tableSchema"),
+    "TableSchema": (["csvw:Schema"], "column*"),
+    "Column": (["csvw:Column"], "columnName propertyUrl"),
+    "Taxon": (["bia:Taxon"], "commonName scientificName"),
+}
+CRATE_FILE_LIST = "file_list.tsv"
+CRATE_FILE_LIST_COLUMNS = [("file_path", "http://bia/filePath"), ("dataset", "http://schema.org/isPartOf"),
+                           ("type", "http://www.w3.org/1999/02/22-rdf-syntax-ns#type")]
+BIA_IMAGE = "http://bia/Image"
+BIA_FILE = "http://bia/File"
+IMAGE_FILE = re.compile(r"\.(ome\.)?(tiff?|btf|qptiff|zarr|zarr\.zip|png|jpe?g|bmp|gif|czi|lif|lsm|nd2|ims|oib|oif|"
+                        r"oir|vsi|ets|ndpi|svs|scn|mrxs|mrc|dm[34]|ser|dcm|nii|nii\.gz|klb|ics|ids|zvi|sld|stk|dv|r3d)$",
+                        re.I)
+
+
+def crate_context() -> dict:
+    d = dict(CRATE_PREFIXES, **{"@type": {"@container": "@set"}})
+    terms = [(n.rstrip("*"), f"{p}:{n}") for p, names in _CTX_SAME.items() for n in names.split()]
+    for name, iri in terms + list(_CTX_RENAMED.items()):
+        d[name] = {"@id": iri.rstrip("*"), **({"@container": "@set"} if iri.endswith("*") else {})}
+    return {"@context": ["https://w3id.org/ro/crate/1.1/context", dict(sorted(d.items()))]}
+
+
+def _crate_entity(model, id_, **values) -> dict:
+    types, fields = _CRATE_MODELS[model]
+    e = {"@id": id_, "@type": list(types)}
+    for f in fields.split():
+        e[f.rstrip("*")] = values.pop(f.rstrip("*"), [] if f.endswith("*") else None)
+    assert not values, f"{model}: unknown fields {list(values)}"
+    return e
+
+
+def _ref(id_) -> dict:
+    return {"@id": id_}
+
+
+def build_crate(study, tables, file_lists=None, filelist_dir=None) -> tuple:
+    """Return (ro-crate-metadata dict, merged file_list.tsv text, Issues).
+
+    file_lists maps a study component's 'File List' name to the file's text (web form); otherwise the
+    files are read from filelist_dir."""
+    plan = {}
+    _, I = build_blocks(study, tables, filelist_dir=filelist_dir, plan=plan)
+    S, taken, graph = study, set(), []
+
+    def W(sheet, row):
+        return sheet + (f" row {row['__row']}" if "__row" in row else "")
+
+    def new_id(kind, text, url=""):
+        if re.match(r"[A-Za-z][A-Za-z0-9+.-]*:", url) and url not in taken and not re.search(r'[\s<>"{}|\\^`]', url):
+            taken.add(url)
+            return url
+        base = "#%s-%s" % (kind, re.sub(r"[^A-Za-z0-9._~-]+", "-", text).strip("-")[:60] or "x")
+        i = base if base not in taken else f"{base}-{short_hash(kind + text)}"
+        while i in taken:
+            i += "x"
+        taken.add(i)
+        return i
+
+    def add(model, id_, **values):
+        graph.append((model, _crate_entity(model, id_, **values)))
+        return id_
+
+    # ---------- Study-level entities
+    lic = S.get("License", "")
+    if lic not in CRATE_LICENSES:
+        I.add("ERROR", "Study", f"RO-Crate: License must be one of {list(CRATE_LICENSES)} (bia-submission-v0)")
+
+    org_ids = {}
+    for k, r in plan["orgs"].items():
+        ror = r.get("ROR ID", "")
+        same = next((i for i in org_ids.values() if ror and i == ror), "")
+        org_ids[k] = same or add("Affiliation", new_id("organisation", k, ror), name=r.get("Name", ""),
+                                 address=r.get("Address") or None)
+    authors = []
+    for r in tables.get("Authors", []):
+        orcid = r.get("ORCID", "")
+        url = "https://orcid.org/" + orcid.strip()[-19:] if orcid and orcid_ok(orcid) else ""
+        authors.append(add("Contributor", new_id("author", r.get("Name", ""), url), name=r.get("Name", ""),
+                           memberOf=[_ref(org_ids[k]) for k in split_multi(r.get("Affiliations", "")) if k in org_ids],
+                           role=split_multi(r.get("Roles", "")), email=r.get("E-mail") or None))
+    pubs = []
+    for n, r in enumerate(tables.get("Publications", []), 1):
+        if not any(r.get(k) for k in ("Title", "Authors", "DOI", "Year", "PubMed ID")):
+            continue
+        doi = r.get("DOI", "")
+        doi_url = "https://doi.org/" + doi if doi.startswith("10.") else doi
+        pubs.append(add("Publication", new_id("publication", str(n), doi_url), name=r.get("Title") or None,
+                        authorNames=r.get("Authors") or None,
+                        yearPublished=int(r["Year"]) if re.fullmatch(r"\d{4}", r.get("Year", "")) else None,
+                        pubmedId=r.get("PubMed ID") or None, doi=doi_url or None))
+    grants, funders = [], {}
+    for n, r in enumerate(tables.get("Grants", []), 1):
+        if not (r.get("Agency") or r.get("Grant ID")):
+            continue
+        agency = r.get("Agency", "")
+        if agency and agency not in funders:
+            funders[agency] = add("FundingBody", new_id("funder", agency), name=agency)
+        grants.append(add("Grant", new_id("grant", r.get("Grant ID") or str(n)),
+                          funder=[_ref(funders[agency])] if agency else [], identifier=r.get("Grant ID") or None))
+    links = [add("ExternalReference", new_id("link", str(n), r["URL"]), description=r.get("Description") or None)
+             for n, r in enumerate(tables.get("Links", []), 1) if r.get("URL")]
+
+    # ---------- biosamples, protocols, methods
+    taxa, bio_ids = {}, {}
+    for t, r in plan["bios"].items():
+        org = r.get("Organism", "")
+        tax, _ = biosample_taxon(r)
+        tid = "NCBI:txid" + tax if tax.isdigit() else ""
+        if org and (tid or org) not in taxa:
+            taxa[tid or org] = add("Taxon", new_id("taxon", org, tid), scientificName=org)
+        desc = "\n".join(x for x in (r.get("Biological entity", ""), biosample_description(r)) if x)
+        bio_ids[t] = add("BioSample", new_id("biosample", t), name=t, description=desc,
+                         experimentalVariableDescription=[r[c] for c in ("Experimental variable",) if r.get(c)],
+                         extrinsicVariableDescription=[r[c] for c in ("Extrinsic variable",) if r.get(c)],
+                         intrinsicVariableDescription=[r[c] for c in ("Intrinsic variable",) if r.get(c)],
+                         organismClassification=[_ref(taxa[tid or org])] if org else [])
+    prot_ids = {k: add("SpecimenImagingPreparationProtocol", new_id("preparation", k), name=k,
+                       description=r.get("Sample preparation protocol", ""))
+                for k, r in plan["prots"].items()}
+    acq_ids = {}
+    for t, r in plan["acqs"].items():
+        m = re.search(r"FBbi[_:](\d{8})", r.get("Imaging method term ID", ""))
+        if not m:
+            I.add("ERROR", W("Acquisitions", r), f"RO-Crate: '{t}' needs an Imaging method term ID (FBbi) "
+                                                  "- required by bia-submission-v0")
+        acq_ids[t] = add("ImageAcquisitionProtocol", new_id("acquisition", t), name=t,
+                         description=r.get("Image acquisition parameters", ""),
+                         imagingInstrumentDescription=r.get("Imaging instrument", ""),
+                         imagingMethodName=[r["Imaging method"]] if r.get("Imaging method") else [],
+                         fbbiId=[f"http://purl.obolibrary.org/obo/FBbi_{m.group(1)}"] if m else [])
+    ana_ids = {t: add("ImageAnalysisMethod", new_id("analysis", t), name=t,
+                      description=r.get("Image analysis overview", ""))
+               for t, r in plan["anas"].items()}
+    cor_ids = {t: add("ImageCorrelationMethod", new_id("correlation", t), name=t,
+                      description=r.get("Spatial and temporal alignment") or t,
+                      fiducialsUsed=r.get("Fiducials used") or None,
+                      transformationMatrix=r.get("Transformation matrix") or None)
+               for t, r in plan["cors"].items()}
+
+    # ---------- datasets (study components) + merged file list
+    fl_dir = Path(filelist_dir) if filelist_dir else None
+    datasets, rows, extra_cols, seen_paths = [], [], [], {}
+    for name, r in plan["scs"].items():
+        assocs = plan["assoc_by_sc"].get(name, [])
+
+        def refs(key, idmap):
+            return [_ref(idmap[v]) for v in dict.fromkeys(x[key] for x in assocs) if v in idmap]
+        did = add("Dataset", new_id("dataset", name), name=name, description=r.get("Description") or None,
+                  associatedBiologicalEntity=refs("b", bio_ids),
+                  associatedSpecimenImagingPreparationProtocol=refs("p", prot_ids),
+                  associatedImageAcquisitionProtocol=refs("a", acq_ids),
+                  associatedImageAnalysisMethod=refs("an", ana_ids),
+                  associatedImageCorrelationMethod=refs("co", cor_ids))
+        datasets.append(did)
+        where, fl = W("StudyComponents", r), r.get("File List", "")
+        text = (file_lists or {}).get(fl, (file_lists or {}).get(Path(fl).name))
+        from_dir = text is None and fl_dir and fl and (fl_dir / fl).is_file()
+        if from_dir:
+            text = (fl_dir / fl).read_text(encoding="utf-8-sig")
+        if text is None:
+            I.add("ERROR", where, f"RO-Crate: file list {fl!r} of {name!r} was not provided"
+                  + (f" (looked in {fl_dir})" if fl_dir else ""))
+            continue
+        if not fl.lower().endswith(".tsv"):
+            I.add("ERROR", where, f"RO-Crate: only TSV file lists can be merged into {CRATE_FILE_LIST}: {fl!r}")
+            continue
+        src = list(csv.reader(io.StringIO(text.lstrip("﻿"), newline=""), delimiter="\t"))
+        if not from_dir:                          # build_blocks has checked those found in filelist_dir
+            check_file_list_rows(fl, src, I, where)
+        header = src[0] if src else []
+        for h in header[1:]:
+            if h in ("file_path", "dataset"):
+                I.add("WARN", where, f"RO-Crate: column {h!r} of {fl} is replaced by the generated one")
+            elif h and h != "type" and h not in extra_cols:
+                extra_cols.append(h)
+        n_rows = n_images = 0
+        for line in src[1:]:
+            if not line or not line[0].strip():
+                continue
+            vals = dict(zip(header, line))
+            path = line[0]
+            if path in seen_paths:
+                I.add("ERROR", where, f"RO-Crate: {path!r} is listed in {fl} and in {seen_paths[path]}")
+                continue
+            seen_paths[path] = fl
+            typ = vals.get("type", "").strip()
+            typ = "http://bia/" + typ if typ in ("Image", "File", "AnnotationData") else typ
+            typ = typ or (BIA_IMAGE if IMAGE_FILE.search(path) else BIA_FILE)
+            n_rows, n_images = n_rows + 1, n_images + (typ == BIA_IMAGE)
+            rows.append(dict(vals, file_path=path, dataset=did, type=typ))
+        if not n_rows:
+            I.add("ERROR", where, f"RO-Crate: file list {fl} of {name!r} lists no files")
+        elif refs("a", acq_ids) and not n_images:
+            I.add("ERROR", where, f"RO-Crate: {name!r} has an image acquisition but none of its files is an image "
+                                  f"(add a 'type' column with '{BIA_IMAGE}' to the file list)")
+
+    out = io.StringIO()
+    w = csv.writer(out, delimiter="\t", lineterminator="\n")
+    cols = [c for c, _ in CRATE_FILE_LIST_COLUMNS] + extra_cols
+    w.writerow(cols)
+    w.writerows([row.get(c, "") for c in cols] for row in rows)
+    col_ids = [f"_:col{i}" for i in range(len(cols))]
+    props = dict(CRATE_FILE_LIST_COLUMNS)
+    for cid, c in zip(col_ids, cols):
+        add("Column", cid, columnName=c, propertyUrl=props.get(c))
+    add("TableSchema", "_:ts0", column=[_ref(c) for c in col_ids])
+    add("FileList", CRATE_FILE_LIST, tableSchema=_ref("_:ts0"))
+
+    add("Study", "./", name=S.get("Title", ""), author=[_ref(a) for a in authors],
+        description=S.get("Description", ""), license=CRATE_LICENSES.get(lic) or S.get("License URL") or None,
+        datePublished=S.get("Release date") or None, keywords=plan["keywords"],
+        acknowledgement=S.get("Acknowledgements") or None,
+        hasPart=[_ref(CRATE_FILE_LIST)] + [_ref(d) for d in datasets], accessionId=S.get("Accession", ""),
+        doi=S.get("DOI") or None, seeAlso=[_ref(x) for x in links], relatedPublication=[_ref(p) for p in pubs],
+        funding=[_ref(g) for g in grants], fundingStatement=S.get("Funding statement") or None)
+
+    order = {m: i for i, m in enumerate(_CRATE_MODELS)}
+    meta = {"@id": "ro-crate-metadata.json", "@type": "CreativeWork",
+            "conformsTo": _ref("https://w3id.org/ro/crate/1.1"), "about": _ref("./")}
+    crate = dict(crate_context(), **{"@graph": [meta] + [e for _, e in sorted(
+        graph, key=lambda me: (order[me[0]], me[1]["@id"]))]})
+    return crate, out.getvalue(), I
+
+
+def write_crate(out_dir, crate, file_list_tsv):
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "ro-crate-metadata.json").write_text(json.dumps(crate, indent=2, ensure_ascii=False) + "\n",
+                                                    encoding="utf-8")
+    (out_dir / CRATE_FILE_LIST).write_text(file_list_tsv, encoding="utf-8")
 
 
 # ============================================================ Xenium helper
@@ -1257,6 +1579,24 @@ def api_build(payload: str) -> str:
     })
 
 
+def api_build_crate(payload: str, file_lists: str, zip_path: str = "") -> str:
+    """file_lists: JSON {file list name: text}. With zip_path, also write the crate there as a .zip."""
+    d = json.loads(payload)
+    study = {k: cellstr(v) for k, v in (d.get("study") or {}).items()}
+    crate, tsv, issues = build_crate(study, _payload_tables(d), file_lists=json.loads(file_lists or "{}"))
+    metadata = json.dumps(crate, indent=2, ensure_ascii=False) + "\n"
+    if zip_path:
+        import zipfile
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("ro-crate-metadata.json", metadata)
+            z.writestr(CRATE_FILE_LIST, tsv)
+    return json.dumps({
+        "metadata": metadata, "file_list": tsv,
+        "issues": [list(i) for i in issues.items],
+        "errors": issues.count("ERROR"), "warnings": issues.count("WARN"), "notes": issues.count("INFO"),
+    })
+
+
 def _strip_rows(tables: dict) -> dict:
     return {k: [{c: v for c, v in r.items() if not c.startswith("__")} for r in rows] for k, rows in tables.items()}
 
@@ -1299,6 +1639,12 @@ def main(argv=None):
         p.add_argument("--keep-empty", action="store_true", help="emit empty Publication/Funding sections")
         p.add_argument("--filelist-dir", help="directory holding the file lists, to validate them too")
         p.add_argument("--report", help="also write the validation report to this file")
+    p = sp.add_parser("ro-crate", help="validate and write a BIA RO-Crate (bia-ro-crate-validator format)")
+    p.add_argument("workbook")
+    p.add_argument("out_dir")
+    p.add_argument("--filelist-dir", help="directory holding the file lists (default: the workbook's directory)")
+    p.add_argument("--force", action="store_true", help="write the crate even if there are errors")
+    p.add_argument("--report", help="also write the validation report to this file")
     p = sp.add_parser("diff", help="semantic diff of two PageTab TSVs")
     p.add_argument("a")
     p.add_argument("b")
@@ -1335,6 +1681,25 @@ def main(argv=None):
             n_spec = sum(1 for b in blocks if b.kind == "Specimen")
             n_asso = sum(1 for b in blocks if b.kind == "Associations")
             print(f"\nwrote {a.out}: {len(blocks)} blocks ({n_spec} specimens, {n_asso} associations)")
+        return 1 if issues.count("ERROR") else 0
+    if a.cmd == "ro-crate":
+        study, tables = read_workbook(a.workbook)
+        fl_dir = Path(a.filelist_dir or Path(a.workbook).parent)
+        target = (Path(a.out_dir) / CRATE_FILE_LIST).resolve()
+        if any((fl_dir / r.get("File List", "")).resolve() == target for r in tables.get("StudyComponents", [])):
+            sys.exit(f"{a.out_dir} holds the study components' file list {CRATE_FILE_LIST}: choose another OUT_DIR")
+        crate, tsv, issues = build_crate(study, tables, filelist_dir=fl_dir)
+        report = issues.render()
+        print(report)
+        if a.report:
+            Path(a.report).write_text(report + "\n", encoding="utf-8")
+        if issues.count("ERROR") and not a.force:
+            print("\nNOT written: fix the errors above (or use --force).")
+            return 1
+        write_crate(a.out_dir, crate, tsv)
+        n_files = tsv.count("\n") - 1
+        print(f"\nwrote {Path(a.out_dir) / 'ro-crate-metadata.json'} ({len(crate['@graph'])} entities) "
+              f"and {Path(a.out_dir) / CRATE_FILE_LIST} ({n_files} files)")
         return 1 if issues.count("ERROR") else 0
     if a.cmd == "diff":
         d = diff_blocks(parse_pagetab(a.a), parse_pagetab(a.b), Path(a.a).name, Path(a.b).name)
